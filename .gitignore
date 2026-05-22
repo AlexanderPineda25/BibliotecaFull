@@ -1,0 +1,13 @@
+.env
+.env.azure.generated
+.env.docker-verify
+biblioteca-deploy.tar.gz
+
+node_modules/
+dist/
+bin/
+obj/
+
+*.log
+.DS_Store
+Thumbs.db
