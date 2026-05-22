@@ -101,9 +101,10 @@ La solución implementa una arquitectura moderna basada en **microservicios inde
 - **RabbitMQ**: Message broker para eventos del catálogo
 
 #### **5. Infraestructura**
-- **Docker Compose**: Orquestación local de 7 contenedores
-- **Azure VM**: Despliegue en nube con automatización PowerShell
-- **Cloud-init**: Provisioning automático de dependencias
+- **Docker Compose**: Orquestación local de 7 contenedores para desarrollo
+- **Kubernetes (AKS)**: Orquestación en nube de contenedores con auto-scaling
+- **Kustomize**: Gestión de manifiestos para múltiples entornos (dev, prod)
+- **Azure Container Registry**: Registro privado de imágenes Docker
 
 ### Ventajas de la Solución
 
@@ -163,15 +164,15 @@ Backend Chat:  Node.js 20 + Express.js
 Datos:         PostgreSQL 16 Alpine
 Cache/Stream:  Redis 7 Alpine
 Broker:        RabbitMQ 3 Management Alpine
-Orquestación:  Docker Compose
-Cloud:         Azure VM (Ubuntu 22.04)
-IaC:           PowerShell + Azure CLI
+Orquestación:  Docker Compose (local) / Kubernetes AKS (cloud)
+Cloud:         Azure Kubernetes Service (AKS)
+IaC:           PowerShell + Azure CLI + Kustomize
 ```
 
-### Prueba Rápida
+### Verificación Local
 
 ```powershell
-# Levantar stack completo
+# Levantar stack completo con Docker Compose
 docker compose up -d --build
 
 # Verificar servicios
@@ -184,57 +185,99 @@ curl http://localhost:3003/api/chatbot/health
 docker compose exec -T redis redis-cli XLEN chatbot_events
 ```
 
+### Verificación en Kubernetes (AKS)
+
+```bash
+# Obtener credenciales del cluster
+az aks get-credentials --resource-group rg-biblioteca-aks-eastus2 --name biblioteca-aks
+
+# Verificar pods
+kubectl get pods -n biblioteca
+kubectl get services -n biblioteca
+kubectl get deployments -n biblioteca
+
+# Ver logs
+kubectl logs -n biblioteca -l app=identity-service
+kubectl logs -n biblioteca -l app=catalog-service
+kubectl logs -n biblioteca -l app=chatbot-service
+
+# Acceder al servicio frontend (LoadBalancer IP)
+kubectl get service frontend -n biblioteca
+curl http://<EXTERNAL-IP>:4173
+```
+
 ---
 
-## 4. Cloud Infrastructure Diagram
+## 4. Cloud Infrastructure Diagram (AKS)
 
 ```mermaid
 flowchart LR
   User["👤 Usuario<br/>Navegador"]
-  DNS["🌐 DNS / IP<br/>172.202.25.203"]
+  DNS["🌐 Dominio / IP<br/>LoadBalancer IP"]
   
   User -->|HTTP/HTTPS| DNS
   
   subgraph AzureRegion["🔷 Azure - Región East US 2"]
-    subgraph NSG["Network Security Group<br/>Puertos abiertos: 4173,5132,3002,3003,15672"]
-      VM["Ubuntu 22.04 VM<br/>Standard_B2s"]
+    subgraph NSG["Network Security Group<br/>Puertos: 80, 443"]
+      LB["Azure Load Balancer<br/>Public IP"]
     end
-  end
-  
-  DNS --> NSG
-  
-  subgraph Docker["🐳 Docker Engine en VM"]
-    Frontend["Frontend Nginx<br/>:4173"]
-    Identity["Identity API .NET<br/>:5132"]
-    Catalog["Catalog API Node<br/>:3002"]
-    Chatbot["Chatbot API Node<br/>:3003"]
     
-    subgraph Internal["Internal Network"]
-      Postgres["PostgreSQL 16<br/>:5432"]
-      Redis["Redis Streams<br/>:6379"]
-      Rabbit["RabbitMQ<br/>:5672"]
+    subgraph AKSCluster["☸️ Kubernetes Cluster (AKS)"]
+      Ingress["Ingress Controller<br/>Nginx"]
+      
+      subgraph Services["Kubernetes Services"]
+        FrontendSvc["Service: frontend<br/>LoadBalancer"]
+        IdentitySvc["Service: identity<br/>ClusterIP"]
+        CatalogSvc["Service: catalog<br/>ClusterIP"]
+        ChatbotSvc["Service: chatbot<br/>ClusterIP"]
+      end
+      
+      subgraph Pods["Microservices Pods"]
+        Frontend["Frontend Pods<br/>Nginx + React<br/>replicas: 2"]
+        Identity["Identity Pods<br/>.NET 10.0<br/>replicas: 2"]
+        Catalog["Catalog Pods<br/>Node.js<br/>replicas: 3"]
+        Chatbot["Chatbot Pods<br/>Node.js<br/>replicas: 2"]
+      end
+      
+      subgraph Stateful["Stateful Services"]
+        Postgres["PostgreSQL<br/>Persistent Volume"]
+        Redis["Redis<br/>Persistent Volume"]
+        Rabbit["RabbitMQ<br/>Persistent Volume"]
+      end
+      
+      subgraph Storage["Azure Managed Disks"]
+        Disks["PersistentVolumeClaims<br/>PostgreSQL, Redis, RabbitMQ"]
+      end
     end
   end
   
-  VM --> Frontend
-  VM --> Identity
-  VM --> Catalog
-  VM --> Chatbot
-  VM --> Internal
+  DNS --> LB
+  LB --> NSG
+  NSG --> Ingress
+  Ingress --> FrontendSvc
   
-  Frontend --> Identity
-  Frontend --> Catalog
-  Frontend --> Chatbot
+  FrontendSvc --> Frontend
+  IdentitySvc --> Identity
+  CatalogSvc --> Catalog
+  ChatbotSvc --> Chatbot
+  
+  Frontend --> IdentitySvc
+  Frontend --> CatalogSvc
+  Frontend --> ChatbotSvc
   
   Identity --> Postgres
   Catalog --> Postgres
   Catalog --> Rabbit
   Chatbot --> Redis
-  Chatbot --> Identity
-  Chatbot --> Catalog
+  Chatbot --> IdentitySvc
+  Chatbot --> CatalogSvc
+  
+  Postgres --> Disks
+  Redis --> Disks
+  Rabbit --> Disks
   
   External["Servicios Externos IA"]
-  Catalog -->|HTTP| HF["🤗 Hugging Face<br/>facebook/bart-large-mnli"]
+  Catalog -->|HTTP| HF["🤗 Hugging Face"]
   Chatbot -->|HTTP| Gemini["🔵 Google Gemini"]
   Chatbot -->|HTTP| Groq["⚡ Groq Cloud"]
   Chatbot -->|HTTP| OpenRouter["🤖 OpenRouter"]
@@ -245,7 +288,9 @@ flowchart LR
   OpenRouter --> External
   
   style AzureRegion fill:#0078d4,stroke:#004578,color:#fff
-  style Docker fill:#2496ed,stroke:#1b5c8c,color:#fff
+  style AKSCluster fill:#326ce5,stroke:#1a3a99,color:#fff
+  style Pods fill:#2496ed,stroke:#0078d4,color:#fff
+  style Stateful fill:#336791,stroke:#1b5c8c,color:#fff
   style External fill:#ff9500,stroke:#cc7700,color:#fff
 ```
 
@@ -422,183 +467,195 @@ erDiagram
 
 ---
 
-## 7. Docker Architecture
+## 7. Container Orchestration Architecture (Kubernetes)
 
 ```mermaid
 flowchart TB
-  subgraph Compose["docker-compose.yml"]
-    subgraph Services["Microservicios (puertos públicos)"]
-      Frontend["frontend:4173<br/>Nginx + React (dist)"]
-      Identity["identity-service:5132<br/>.NET 10.0"]
-      Catalog["catalog-service:3002<br/>Node.js 18"]
-      Chatbot["chatbot-service:3003<br/>Node.js 20"]
-    end
-    
-    subgraph Databases["Bases de Datos (puertos internos)"]
-      Postgres["postgres:5432<br/>PostgreSQL 16 Alpine"]
-      Redis["redis:6379<br/>Redis 7 Alpine"]
-      Rabbit["rabbitmq:5672,15672<br/>RabbitMQ 3 Management Alpine"]
+  subgraph K8sCluster["Kubernetes Cluster (AKS)"]
+    subgraph Namespace["Namespace: biblioteca"]
+      subgraph Microservices["Microservicios (Deployments)"]
+        FrontendDeploy["Frontend Deployment<br/>replicas: 2<br/>Nginx + React"]
+        IdentityDeploy["Identity Deployment<br/>replicas: 2<br/>.NET 10.0"]
+        CatalogDeploy["Catalog Deployment<br/>replicas: 3<br/>Node.js 18"]
+        ChatbotDeploy["Chatbot Deployment<br/>replicas: 2<br/>Node.js 20"]
+      end
+      
+      subgraph Stateful["Stateful Services"]
+        PostgresStateful["PostgreSQL StatefulSet<br/>replicas: 1<br/>Persistent Volume"]
+        RedisStateful["Redis StatefulSet<br/>replicas: 1<br/>Persistent Volume"]
+        RabbitStateful["RabbitMQ StatefulSet<br/>replicas: 1<br/>Persistent Volume"]
+      end
+      
+      subgraph Services["Kubernetes Services"]
+        FrontendSvc["Service: frontend<br/>Type: LoadBalancer<br/>Port: 4173"]
+        IdentitySvc["Service: identity<br/>Type: ClusterIP<br/>Port: 5132"]
+        CatalogSvc["Service: catalog<br/>Type: ClusterIP<br/>Port: 3002"]
+        ChatbotSvc["Service: chatbot<br/>Type: ClusterIP<br/>Port: 3003"]
+      end
+      
+      subgraph Ingress["Ingress"]
+        IngressController["Ingress Controller<br/>nginx-ingress"]
+      end
     end
   end
   
-  Frontend -.->|depends_on| Identity
-  Frontend -.->|depends_on| Catalog
-  Frontend -.->|depends_on| Chatbot
+  FrontendDeploy --> FrontendSvc
+  IdentityDeploy --> IdentitySvc
+  CatalogDeploy --> CatalogSvc
+  ChatbotDeploy --> ChatbotSvc
   
-  Identity -->|healthcheck| Postgres
-  Catalog -->|healthcheck| Postgres
-  Catalog -->|connect| Rabbit
-  Chatbot -->|connect| Redis
-  Chatbot -->|introspect token| Identity
-  Chatbot -->|fetch context| Catalog
+  IdentityDeploy --> PostgresStateful
+  CatalogDeploy --> PostgresStateful
+  CatalogDeploy --> RabbitStateful
+  ChatbotDeploy --> RedisStateful
+  ChatbotDeploy --> IdentitySvc
+  ChatbotDeploy --> CatalogSvc
   
-  Frontend -->|API calls| Identity
-  Frontend -->|API calls| Catalog
-  Frontend -->|API calls| Chatbot
+  IngressController --> FrontendSvc
   
-  Catalog -->|IA requests| HF["🤗 Hugging Face API"]
-  Chatbot -->|IA requests| GeminiAPI["🔵 Gemini API"]
-  Chatbot -->|IA requests| GroqAPI["⚡ Groq API"]
-  Chatbot -->|IA requests| OpenRouterAPI["🤖 OpenRouter API"]
-  
-  Volumes["Docker Volumes"]
-  Postgres -.->|postgres_data| Volumes
-  Redis -.->|redis_data| Volumes
-  
-  style Services fill:#2496ed,stroke:#0078d4,color:#fff
-  style Databases fill:#336791,stroke:#1b5c8c,color:#fff
-  style Compose fill:#434343,stroke:#000,color:#fff
+  style K8sCluster fill:#326ce5,stroke:#1a3a99,color:#fff
+  style Microservices fill:#2496ed,stroke:#0078d4,color:#fff
+  style Stateful fill:#336791,stroke:#1b5c8c,color:#fff
+  style Services fill:#00a4ef,stroke:#0078b5,color:#fff
 ```
 
-### Orquestación
+### Orquestación con Kustomize
 
 ```
-docker compose up -d --build
+k8s/
+├─ base/
+│  ├─ deployment.yaml              # Template base de microservicios
+│  ├─ service.yaml                 # Services (ClusterIP, LoadBalancer)
+│  ├─ statefulset.yaml             # PostgreSQL, Redis, RabbitMQ
+│  ├─ ingress.yaml                 # Ingress configuration
+│  ├─ configmap.yaml               # Environment config
+│  ├─ secret.template.yaml         # API keys (template)
+│  ├─ namespace.yaml               # Namespace: biblioteca
+│  └─ kustomization.yaml           # Kustomize configuration
+│
+└─ overlays/
+   ├─ aks/                         # Production - Azure AKS
+   │  ├─ kustomization.yaml
+   │  ├─ replicas.yaml             # Prod: 2-3 replicas
+   │  └─ resources.yaml            # Prod: CPU/Memory limits
+   │
+   └─ aks-no-domain/               # Alternative sin dominio
+      ├─ kustomization.yaml
+      └─ ingress-patch.yaml        # IP pública sin DNS
 
-├─ postgres:16-alpine
-│  └─ volumes: postgres_data:/var/lib/postgresql/data
-│
-├─ redis:7-alpine
-│  └─ healthcheck: redis-cli ping
-│
-├─ rabbitmq:3-management-alpine
-│  └─ ports: 5672 (amqp), 15672 (management UI)
-│
-├─ identity-service (build from Dockerfile)
-│  ├─ depends_on: [postgres]
-│  └─ ports: 5132:5132
-│
-├─ catalog-service (build from Dockerfile)
-│  ├─ depends_on: [postgres, identity-service, rabbitmq]
-│  └─ ports: 3002:3002
-│
-├─ chatbot-service (build from Dockerfile)
-│  ├─ depends_on: [redis, identity-service, catalog-service]
-│  └─ ports: 3003:3003
-│
-└─ frontend (build from Dockerfile)
-   ├─ depends_on: [identity-service, catalog-service, chatbot-service]
-   └─ ports: 4173:80 (Nginx)
+# Deploy a Kubernetes
+kubectl apply -k k8s/overlays/aks/
+
+# Verificar despliegue
+kubectl get deployments -n biblioteca
+kubectl get pods -n biblioteca
+kubectl get services -n biblioteca
 ```
 
 ---
 
-## 8. Azure Deployment Architecture
+## 8. Azure Deployment Architecture (AKS)
 
 ```mermaid
 flowchart TB
-  LocalMachine["💻 Máquina Local<br/>PowerShell"]
+  LocalMachine["💻 Máquina Local<br/>PowerShell / Bash"]
   
-  Script["azure/deploy-azure-vm.ps1<br/>📜 Script Automatizado"]
+  Script["azure/create-aks-education.ps1<br/>📜 Script Automatizado"]
   
-  AzureCLI["az CLI<br/>Autenticación"]
+  AzureCLI["az CLI + kubectl<br/>Autenticación"]
   
   subgraph AzureSubscription["☁️ Azure Subscription"]
-    RG["Resource Group<br/>rg-biblioteca-demo-eastus2"]
+    RG["Resource Group<br/>rg-biblioteca-aks-eastus2"]
     
     subgraph Network["Networking"]
-      NSG["Network Security Group<br/>Puertos: 4173,5132,3002,3003,15672"]
-      PublicIP["Public IP Address<br/>172.202.25.203"]
+      Vnet["Virtual Network<br/>10.0.0.0/8"]
+      PublicIP["Public IP (Ingress)<br/>LoadBalancer IP"]
+      NSG["Network Security Group<br/>Puertos: 80, 443"]
     end
     
-    subgraph Compute["Compute"]
-      VM["Ubuntu 22.04 VM<br/>Standard_B2s<br/>1 vCPU, 2GB RAM"]
+    subgraph AKSCluster["🔷 AKS Cluster"]
+      ControlPlane["Control Plane<br/>(Managed by Azure)"]
       
-      subgraph VMStorage["VM Storage"]
-        OSDisk["OS Disk<br/>30 GB"]
+      subgraph NodePool["Node Pool"]
+        Node1["Node 1<br/>Standard_B2s"]
+        Node2["Node 2<br/>Standard_B2s"]
+        Node3["Node 3<br/>Standard_B2s"]
       end
+      
+      subgraph K8sResources["Kubernetes Resources"]
+        Deployments["Deployments<br/>(Microservicios)"]
+        StatefulSets["StatefulSets<br/>(BD y colas)"]
+        Services["Services"]
+        Ingress["Ingress"]
+      end
+    end
+    
+    subgraph Storage["Storage"]
+      ACR["Azure Container Registry<br/>Imágenes Docker"]
+      AzureDisks["Azure Managed Disks<br/>PersistentVolumes"]
     end
   end
   
   LocalMachine --> Script
   Script --> AzureCLI
   AzureCLI --> AzureSubscription
-  AzureSubscription --> Network
-  AzureSubscription --> Compute
   
-  subgraph CloudInit["cloud-init (Provisioning)"]
-    UserData["user-data script<br/>- curl install<br/>- Docker install<br/>- docker-compose install"]
-  end
+  AzureSubscription --> RG
+  RG --> Network
+  RG --> AKSCluster
+  RG --> Storage
   
-  VM -.->|user-data| UserData
+  AKSCluster --> ControlPlane
+  ControlPlane --> NodePool
+  NodePool --> K8sResources
   
-  subgraph VMServices["📦 Servicios en VM"]
-    DockerEngine["Docker Engine"]
-    DockerCompose["Docker Compose"]
-    ProjectCode["Código del Proyecto"]
-    EnvFile[".env (producción)"]
-  end
+  Node1 --> ACR
+  Node2 --> ACR
+  Node3 --> ACR
   
-  VM --> DockerEngine
-  DockerEngine --> DockerCompose
-  DockerCompose --> ProjectCode
-  ProjectCode --> EnvFile
+  K8sResources --> AzureDisks
   
-  subgraph Stack["🐳 Stack en Ejecución"]
-    FrontendProd["Frontend:4173"]
-    IdentityProd["Identity:5132"]
-    CatalogProd["Catalog:3002"]
-    ChatbotProd["Chatbot:3003"]
-    
-    PostgresProd["PostgreSQL:5432"]
-    RedisProd["Redis:6379"]
-    RabbitProd["RabbitMQ:5672"]
-  end
-  
-  DockerCompose --> Stack
-  PublicIP --> FrontendProd
+  PublicIP --> Ingress
+  Ingress --> Services
+  Services --> Deployments
+  Services --> StatefulSets
   
   InternetUsers["🌍 Usuarios en Internet"]
-  InternetUsers -->|HTTP:4173| PublicIP
-  InternetUsers -->|Acceso público| FrontendProd
+  InternetUsers -->|HTTPS| PublicIP
   
   style LocalMachine fill:#444,stroke:#000,color:#fff
   style AzureSubscription fill:#0078d4,stroke:#004578,color:#fff
-  style Stack fill:#2496ed,stroke:#0078d4,color:#fff
+  style AKSCluster fill:#326ce5,stroke:#1a3a99,color:#fff
+  style K8sResources fill:#2496ed,stroke:#0078d4,color:#fff
+  style Storage fill:#107c10,stroke:#005a9e,color:#fff
 ```
 
 ### Flujo de Deployment
 
 ```
-1. Local PowerShell ejecuta script
+1. Local PowerShell ejecuta script de creación AKS
    ↓
 2. Az CLI autentica con Azure
    ↓
 3. Crea Resource Group
    ↓
-4. Crea VM con cloud-init
+4. Provee AKS cluster con 3 nodes
    ↓
-5. Abre Network Security Group ports
+5. Configura networking (vnet, NSG, PublicIP)
    ↓
-6. Genera .env con URLs públicas
+6. Obtiene kubeconfig (credenciales)
    ↓
-7. SSH/SCP: copia proyecto a VM
+7. Construye y sube imágenes a Azure Container Registry
    ↓
-8. SSH: ejecuta docker compose up
+8. Deploy manifiestos Kubernetes (kustomize)
    ↓
-9. Stack completo corriendo en nube
+9. Crea StatefulSets para BD y colas
    ↓
-10. Acceso público en http://172.202.25.203:4173
+10. Expone servicio via LoadBalancer/Ingress
+    ↓
+11. Cluster completamente operativo (auto-scaling habilitado)
+    ↓
+12. Acceso público en LoadBalancer IP o dominio personalizado
 ```
 
 ---
@@ -822,4 +879,39 @@ El proyecto está **listo para demostración** en la evaluación final.
 **Documento generado**: Mayo 2026  
 **Versión**: 2.0  
 **Estado**: ✅ Completo y operativo  
-**IP Pública**: `172.202.25.203`
+**IP Pública**: `http://52.158.169.2/`
+## Actualizacion: Kubernetes, AKS y repositorios separados
+
+La arquitectura ahora incluye una ruta avanzada de despliegue en Azure Kubernetes Service con repositorios independientes:
+
+- `Biblioteca-Frontend`: frontend React con Dockerfile, manifiestos Kubernetes, pipeline GitHub Actions y despliegue independiente.
+- `biblioteca-microservicios`: backend distribuido con Identity, Catalog, Chatbot, PostgreSQL, RabbitMQ y Redis Streams, todos definidos como recursos Kubernetes.
+
+Archivos clave:
+
+- `KUBERNETES_AKS_GUIDE.md`
+- `GUIA_AKS_EDUCATION_PASO_A_PASO.md`
+- `azure/create-aks-education.ps1`
+- `Biblioteca-Frontend/k8s/`
+- `Biblioteca-Frontend/.github/workflows/frontend-aks-ci-cd.yml`
+- `biblioteca-microservicios/k8s/`
+- `biblioteca-microservicios/.github/workflows/backend-aks-ci-cd.yml`
+
+Diagrama AKS resumido:
+
+```mermaid
+flowchart LR
+  FERepo["Repo Frontend"] --> ACR["Azure Container Registry"]
+  BERepo["Repo Backend"] --> ACR
+  ACR --> AKS["Azure Kubernetes Service"]
+  AKS --> FE["biblioteca-frontend"]
+  AKS --> ID["identity-service"]
+  AKS --> CAT["catalog-service"]
+  AKS --> CHAT["chatbot-service"]
+  ID --> PG["PostgreSQL"]
+  CAT --> PG
+  CAT --> RAB["RabbitMQ"]
+  CHAT --> REDIS["Redis Streams"]
+```
+
+La ruta AKS complementa el despliegue existente en Azure VM. Para Azure Education se recomienda iniciar con ACR Basic, un nodo AKS y recursos pequenos.

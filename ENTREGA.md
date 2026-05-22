@@ -150,8 +150,10 @@ docker compose exec -T rabbitmq rabbitmq-diagnostics list_channels
 - **Servicios desacoplados**: ✅ Comunicación vía HTTP/WebSocket
 
 ### ✅ **2. Despliegue en Azure**
+- **Azure Kubernetes Service**: Despliegue AKS funcional en `http://52.158.169.2`
+- **ACR**: Imagenes publicadas en `acrbiblioalex25.azurecr.io`
 - **Azure VM**: ✅ Automatizado con PowerShell
-- **Acceso público**: ✅ IP: `172.202.25.203`
+- **Acceso público VM**: ✅ IP: `172.202.25.203`
 - **Stack ejecutable**: ✅ Docker Compose en la VM
 - **Puertos abiertos**: ✅ 4173, 5132, 3002, 3003, 15672
 - **Reproducibilidad**: ✅ Script `deploy-azure-vm.ps1`
@@ -428,7 +430,158 @@ sudo docker compose restart chatbot-service
 sudo docker compose up -d --build chatbot-service
 ```
 
-## 13. AI Providers Integration Flow
+## 13. Despliegue Automatizado en AKS - Script `deploy-aks.ps1`
+
+Se ha creado un script PowerShell completamente automatizado para desplegar toda la arquitectura en Azure Kubernetes Service (AKS) con un único comando:
+
+```powershell
+.\azure\deploy-aks.ps1
+```
+
+### Arquitectura de Despliegue AKS
+
+```mermaid
+flowchart TB
+  Dev["Equipo local"] --> Script["deploy-aks.ps1"]
+  Script --> Validate["Valida CLI tools<br/>(kubectl, docker, az)"]
+  Script --> LoadEnv["Lee .env con<br/>API keys"]
+  Script --> BuildImages["Build & Push<br/>imágenes a ACR"]
+  
+  BuildImages --> CatalogImg["catalog-service<br/>imagen"]
+  BuildImages --> ChatbotImg["chatbot-service<br/>imagen"]
+  BuildImages --> IdentityImg["identity-service<br/>imagen"]
+  BuildImages --> FrontendImg["biblioteca-frontend<br/>imagen"]
+  
+  Script --> CreateSecrets["Crea secretos<br/>Kubernetes"]
+  Script --> ApplyManifests["Aplica manifiestos<br/>con Kustomize"]
+  Script --> UpdateDeployments["Actualiza<br/>deployments"]
+  Script --> WaitRollout["Espera rollout<br/>de pods"]
+  Script --> InitDB["Init PostgreSQL<br/>(opcional)"]
+  
+  WaitRollout --> Ingress["Ingress IP<br/>52.158.169.2"]
+  Ingress --> URL["Acceso en<br/>http://52.158.169.2"]
+```
+
+### Características del Script Automatizado
+
+El script realiza las siguientes acciones de forma completamente automática:
+
+1. **Validación de entorno**
+   - Verifica que `kubectl`, `docker` y `az CLI` estén instalados
+   - Valida autenticación en Azure CLI
+
+2. **Generación de versiones**
+   - Crea tag único con timestamp: `aks-20260522-120000`
+
+3. **Construcción de imágenes Docker**
+   - Compila los 3 microservicios backend
+   - Compila frontend inyectando IP del ingress como env var
+   - Empuja todas las imágenes a Azure Container Registry (ACR)
+
+4. **Gestión de secretos**
+   - Inyecta API keys de IA (HF_API_TOKEN, GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY)
+   - Inyecta credenciales de base de datos (DB_USER, DB_PASSWORD)
+   - Inyecta credenciales RabbitMQ y Redis
+   - Inyecta credenciales ACR
+
+5. **Despliegue de servicios**
+   - Aplica manifiestos base de Kubernetes con `kubectl apply -k`
+   - Crea namespace, configmaps, secrets, deployments, services e ingress
+
+6. **Configuración de red**
+   - Obtiene IP pública del ingress
+   - Actualiza ConfigMap con IP para CORS y OpenRouter Referer
+
+7. **Gestión de rollout**
+   - Actualiza deployments con nuevas imágenes
+   - Espera a que todos los pods lleguen a estado `Running`
+   - Valida que los servicios estén healthy
+
+8. **Inicialización de base de datos** (opcional con `-initDb`)
+   - Detecta si PostgreSQL está vacío
+   - Ejecuta `init.sql` de forma automática
+
+### Uso del Script
+
+```powershell
+# Despliegue completo (build, push, manifiestos, rollout)
+.\azure\deploy-aks.ps1
+
+# Con archivo .env personalizado
+.\azure\deploy-aks.ps1 -envFile "C:\custom\.env"
+
+# Skipping Docker build (útil para actualizar solo manifiestos)
+.\azure\deploy-aks.ps1 -skipBuild
+
+# Inicializar base de datos en el deployment
+.\azure\deploy-aks.ps1 -initDb
+
+# Especificar contexto de Kubernetes
+.\azure\deploy-aks.ps1 -kubeContext "aks-biblioteca-edu"
+
+# Combinado
+.\azure\deploy-aks.ps1 -skipBuild -initDb -kubeContext "aks-biblioteca-edu"
+```
+
+### Ejemplo Completo de Despliegue
+
+```powershell
+# 1. Posicionate en el directorio raíz del proyecto
+cd "C:\Users\AlexP\OneDrive\Escritorio\Teleco 1"
+
+# 2. Asegura que .env tiene todas las API keys
+# (HF_API_TOKEN, GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, etc)
+
+# 3. Ejecuta el despliegue completo
+.\azure\deploy-aks.ps1 -initDb
+
+# 4. Espera los mensajes de éxito:
+# [✓] All deployments rolled out successfully in 45.23s
+# Access your application at: http://52.158.169.2
+
+# 5. Abre el navegador
+Start-Process "http://52.158.169.2"
+
+# 6. Inicia sesión con admin/admin
+```
+
+### Verificación Post-Despliegue
+
+```powershell
+# Ver todos los pods
+kubectl get pods -n biblioteca
+
+# Ver servicios e ingress
+kubectl get svc,ingress -n biblioteca
+
+# Ver logs de un servicio específico
+kubectl logs -n biblioteca deployment/chatbot-service --tail=100
+
+# Acceder a un pod
+kubectl exec -it deployment/catalog-service -n biblioteca -- /bin/sh
+
+# Health checks
+Invoke-RestMethod "http://52.158.169.2/api/catalog/health"
+Invoke-RestMethod "http://52.158.169.2/api/chatbot/health"
+```
+
+### Troubleshooting
+
+```powershell
+# Si algo falla, actualiza solo manifiestos sin rebuild
+.\azure\deploy-aks.ps1 -skipBuild
+
+# Ver eventos de un pod
+kubectl describe pod <pod-name> -n biblioteca
+
+# Ver ConfigMap con IP actual
+kubectl get configmap -n biblioteca -o yaml
+
+# Acceder a PostgreSQL
+kubectl exec deployment/postgres -n biblioteca -- psql -U postgres -c "SELECT * FROM users;"
+```
+
+## 14. AI Providers Integration Flow
 
 ```mermaid
 sequenceDiagram
@@ -464,7 +617,7 @@ sequenceDiagram
   F-->>U: Muestra respuesta en ventana flotante
 ```
 
-## 14. Contribuciones del Equipo
+## 15. Contribuciones del Equipo
 
 Propuesta de distribucion para presentacion del equipo:
 
@@ -475,21 +628,21 @@ Propuesta de distribucion para presentacion del equipo:
 
 Si el equipo real tiene otros nombres, reemplazar esta seccion por los nombres y responsabilidades definitivas.
 
-## 15. Guión de Demostración en Vivo
+## 16. Guión de Demostración en Vivo
 
 Guion recomendado:
 
-1. Levantar la solucion:
+1. Confirmar el despliegue en AKS:
 
    ```powershell
-   docker compose up -d --build
-   docker compose ps
+   kubectl get pods -n biblioteca
+   kubectl get ingress -n biblioteca
    ```
 
 2. Abrir el frontend:
 
    ```text
-   http://localhost:4173
+   http://52.158.169.2
    ```
 
 3. Iniciar sesion:
@@ -512,14 +665,14 @@ Guion recomendado:
 7. Validar health del microservicio:
 
    ```powershell
-   Invoke-RestMethod http://localhost:3003/api/chatbot/health
+   Invoke-RestMethod http://52.158.169.2/api/chatbot/health
    ```
 
 8. Validar Redis Streams:
 
    ```powershell
-   docker compose exec -T redis redis-cli XLEN chatbot_events
-   docker compose logs --tail=120 chatbot-service
+   kubectl exec deployment/redis -n biblioteca -- redis-cli XLEN chatbot_events
+   kubectl logs deployment/chatbot-service -n biblioteca --tail=120
    ```
 
 9. Mostrar que los eventos `chat.message.received` y `chat.message.completed` fueron procesados.
@@ -531,7 +684,7 @@ Guion recomendado:
     guest / guest
     ```
 
-## 16. Documentación y Referencias
+## 17. Documentación y Referencias
 
 ### Documentos clave en el proyecto:
 
@@ -559,7 +712,7 @@ Guion recomendado:
 - **Cloud**: Microsoft Azure, Docker, PowerShell
 - **Testing**: Postman Collections incluidas
 
-## 17. Conclusiones
+## 18. Conclusiones
 
 **Biblioteca U** demuestra la implementación completa de una aplicación moderna empresarial:
 
@@ -573,7 +726,46 @@ Guion recomendado:
 
 El proyecto está **listo para demostración** durante la evaluación.
 
-**IP Pública**: `172.202.25.203`  
-**Frontend**: `http://172.202.25.203:4173`  
+**IP Publica AKS**: `52.158.169.2`  
+**Frontend y APIs**: `http://52.158.169.2`  
+**ACR**: `acrbiblioalex25.azurecr.io`  
+**AKS**: `aks-biblioteca-edu`  
 **Usuario Demo**: `admin` / `admin`  
 **Fecha de Despliegue**: Mayo 2026
+## Actualizacion AKS, repos separados y CI/CD independiente
+
+La entrega ahora incluye una ruta avanzada de despliegue con Kubernetes en Azure Kubernetes Service. El proyecto queda preparado para separarse en dos repositorios reales:
+
+- `Biblioteca-Frontend`: frontend React/Nginx con Dockerfile, Kubernetes, CI/CD y guia propia.
+- `biblioteca-microservicios`: backend distribuido con `identity-service`, `catalog-service`, `chatbot-service`, PostgreSQL, RabbitMQ y Redis Streams, cada uno con Deployment y Service de Kubernetes.
+
+Documentacion agregada:
+
+- `KUBERNETES_AKS_GUIDE.md`: guia central para Azure Education, AKS, ACR, ingress, repos separados y GitHub Actions.
+- `Biblioteca-Frontend/DEPLOYMENT_AKS.md`: despliegue independiente del frontend.
+- `Biblioteca-Frontend/CI_CD.md`: pipeline frontend.
+- `Biblioteca-Frontend/TECHNOLOGIES.md`: tecnologias frontend.
+- `biblioteca-microservicios/DEPLOYMENT_AKS.md`: despliegue backend/microservicios.
+- `biblioteca-microservicios/CI_CD.md`: pipeline backend.
+- `biblioteca-microservicios/TECHNOLOGIES.md`: tecnologias backend.
+
+Script agregado:
+
+```powershell
+.\azure\create-aks-education.ps1
+```
+
+Este script crea Resource Group, Azure Container Registry Basic y AKS con un nodo para mantener el despliegue razonable en Azure Education.
+
+Validaciones realizadas para esta actualizacion:
+
+- Render de Kubernetes backend con `kubectl kustomize k8s/overlays/aks-no-domain`.
+- Render de Kubernetes frontend con `kubectl kustomize k8s/overlays/aks-no-domain`.
+- Despliegue AKS real con todos los pods `1/1 Running`.
+- Health checks publicos: `/health`, `/api/catalog/health`, `/api/chatbot/health`.
+- Prueba real de chatbot con JWT usando Gemini y Redis Streams.
+- Redis Streams verificado con `XLEN chatbot_events`.
+- Sintaxis PowerShell de scripts Azure.
+- `npm run lint` y `npm run build` en frontend.
+- `dotnet test` en Identity Service.
+- Build Docker de Identity Service con endpoint `/health` para probes de Kubernetes.
